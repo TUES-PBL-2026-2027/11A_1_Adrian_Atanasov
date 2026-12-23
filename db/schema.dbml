@@ -1,0 +1,103 @@
+// BoardVault — E/R модел за dbdiagram.io (DBML)
+// Постави съдържанието в https://dbdiagram.io/d за визуализация и експорт (PNG / PDF)
+
+Project BoardVault {
+  database_type: 'PostgreSQL'
+  Note: 'Клуб за настолни игри и умна библиотека с опашка за чакащи (Java 25 + PostgreSQL 17)'
+}
+
+Table board_games {
+  id uuid [pk, default: `gen_random_uuid()`]
+  title varchar(150) [not null]
+  category varchar(80) [not null]
+  min_players integer [not null, note: 'CHECK (min_players >= 1)']
+  max_players integer [not null, note: 'CHECK (max_players >= min_players)']
+  deposit_cents integer [not null, note: 'В центове, CHECK (deposit_cents >= 0)']
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'Заглавия на настолни игри в каталога (отделени от физическите копия по 3NF).'
+}
+
+Table members {
+  id uuid [pk, default: `gen_random_uuid()`]
+  full_name varchar(120) [not null]
+  email varchar(255) [not null, unique]
+  tier varchar(20) [not null, note: 'BASIC | STUDENT | PREMIUM']
+  fine_balance_cents integer [not null, default: 0, note: 'В центове, CHECK (fine_balance_cents >= 0); >= 1000 блокира заемане']
+  created_at timestamptz [not null, default: `now()`]
+
+  Note: 'Членове на клуба и текущ баланс на неплатените им глоби.'
+}
+
+Table game_copies {
+  id uuid [pk, default: `gen_random_uuid()`]
+  game_id uuid [not null]
+  inventory_code varchar(16) [not null, unique, note: 'Формат BV-0001 (^BV-[0-9]{4}$)']
+  state_type varchar(20) [not null, default: 'AVAILABLE', note: 'AVAILABLE | LOANED | RESERVED | UNDER_REPAIR']
+  reserved_for_member_id uuid [null, note: 'Попълва се само при state_type = RESERVED']
+  reserved_until timestamptz [null, note: 'Краен срок за вземане при RESERVED']
+  repair_reason varchar(255) [null, note: 'Попълва се само при state_type = UNDER_REPAIR']
+
+  Indexes {
+    game_id [name: 'idx_game_copies_game']
+    state_type [name: 'idx_game_copies_state']
+  }
+
+  Note: 'Физически кутии на рафта. Държат се в синхрон със sealed CopyState в Java 25.'
+}
+
+Table loans {
+  id uuid [pk, default: `gen_random_uuid()`]
+  copy_id uuid [not null]
+  member_id uuid [not null]
+  borrowed_at timestamptz [not null, default: `now()`]
+  due_at timestamptz [not null, note: 'CHECK (due_at > borrowed_at)']
+  returned_at timestamptz [null, note: 'NULL означава активен заем']
+  fine_charged_cents integer [not null, default: 0, note: 'Начислена глоба при връщане (>= 0)']
+  damaged boolean [not null, default: false]
+  damage_notes varchar(255) [null]
+
+  Indexes {
+    copy_id [name: 'uq_active_loan_per_copy', note: 'Partial UNIQUE WHERE returned_at IS NULL']
+    member_id [name: 'idx_loans_member_active']
+  }
+
+  Note: 'История и текущи заеми. Частичният уникален индекс забранява 2 активни заема за 1 копие.'
+}
+
+Table waitlist_entries {
+  id uuid [pk, default: `gen_random_uuid()`]
+  game_id uuid [not null]
+  member_id uuid [not null]
+  requested_at timestamptz [not null, default: `now()`]
+  status varchar(20) [not null, default: 'WAITING', note: 'WAITING | RESERVED | FULFILLED | EXPIRED | CANCELLED']
+
+  Indexes {
+    (game_id, member_id) [name: 'uq_active_waitlist_member_game', note: "Partial UNIQUE WHERE status IN ('WAITING', 'RESERVED')"]
+    (game_id, requested_at) [name: 'idx_waitlist_fifo', note: "FIFO ред WHERE status = 'WAITING'"]
+  }
+
+  Note: 'N:M асоциативна таблица между members и board_games за опашката с чакащи.'
+}
+
+Table audit_logs {
+  id bigint [pk, increment]
+  event_type varchar(60) [not null]
+  entity_id uuid [not null, note: 'Логическа препратка без FK, за да се пази одит историята']
+  details text [not null]
+  occurred_at timestamptz [not null, default: `now()`]
+
+  Indexes {
+    (entity_id, occurred_at) [name: 'idx_audit_logs_entity_time']
+  }
+
+  Note: 'Неизменяем дневник на домейн събитията (записва се от Observer -> AuditLogListener).'
+}
+
+// Релации и правила за изтриване (Crow's Foot)
+Ref: game_copies.game_id > board_games.id [delete: restrict]
+Ref: game_copies.reserved_for_member_id > members.id [delete: set null]
+Ref: loans.copy_id > game_copies.id [delete: restrict]
+Ref: loans.member_id > members.id [delete: restrict]
+Ref: waitlist_entries.game_id > board_games.id [delete: restrict]
+Ref: waitlist_entries.member_id > members.id [delete: restrict]
